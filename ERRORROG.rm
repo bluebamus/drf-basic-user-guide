@@ -1,0 +1,122 @@
+# 오류 로그: 중첩된 쓰기 가능 시리얼라이저 유효성 검사 문제
+
+## 문제 설명
+
+주요 문제는 `drf-writable-nested` 시리얼라이저를 사용하여 중첩된 `SocialAccount` 및 `Post` 객체로 `Profile` 인스턴스를 생성하거나 업데이트하려고 할 때 지속적인 `ValidationError`가 발생한다는 것입니다. 핵심 문제는 중첩된 시리얼라이저(`SocialAccountSerializer` 및 `PostSerializer`)의 `profile` 외래 키 필드가 유효성 검사 중에 필수로 표시된다는 점입니다. 이 필드의 값은 저장 작업 중에 부모 `ProfileSerializer`에 의해 설정될 예정임에도 불구하고 말입니다.
+
+이 문제는 `SocialAccount` 및 `Post` 모델의 `profile` 외래 키에 대한 엄격한 `null=False` 제약 조건과 `replace` 도구의 정확한 문자열 일치 요구 사항으로 인해 코드 변경 사항을 안정적으로 적용할 수 없다는 점으로 인해 더욱 악화됩니다.
+
+## 영향을 받는 파일 및 구성 요소
+
+*   `sample/serializers.py`: `ProfileSerializer`, `SocialAccountSerializer`, `PostSerializer`의 정의를 포함합니다.
+*   `sample/models.py`: `profile` 외래 키 필드를 포함하여 `SocialAccount` 및 `Post` 모델을 정의합니다.
+*   `sample/test_serializers.py`: 이 문제를 드러내는 실패한 테스트를 포함합니다.
+
+## 상세 오류 분석
+
+### 1. `ValidationError: {'social_accounts': [{'profile': [ErrorDetail(string='이 필드는 필수 항목입니다.', code='required')]}, ...]}`
+
+이것은 가장 빈번하고 지속적인 오류입니다. 중첩된 `social_accounts` 또는 `posts` 데이터를 처리할 때 `ProfileSerializer`에 대한 `is_valid()` 호출 중에 발생합니다.
+
+**트레이스백 스니펫 (`test_profile_serializer_create_nested` 및 `test_profile_serializer_update_nested`에서):**
+```
+E           rest_framework.exceptions.ValidationError: {'social_accounts': [{'profile': [ErrorDetail(string='이 필드는 필수 항목입니다.', code='required')]}, {'profile': [ErrorDetail(string='이 필드는 필수 항목입니다.', code='required')]}]}
+```
+
+**근본 원인:**
+`SocialAccount` 및 `Post` 모델의 `profile` 필드는 `null=False`인 `Profile`에 대한 `ForeignKey`입니다.
+
+**`sample/models.py` - SocialAccount 및 Post `profile` 필드 정의:**
+```python
+# SocialAccount 모델에서:
+class SocialAccount(models.Model):
+    profile = models.ForeignKey(Profile, on_delete=models.CASCADE, related_name='social_accounts', verbose_name="프로필")
+    # ...
+
+# Post 모델에서:
+class Post(models.Model):
+    profile = models.ForeignKey(Profile, on_delete=models.CASCADE, related_name='posts', verbose_name="프로필")
+    # ...
+```
+`null=False`는 `ForeignKey`의 기본값이므로 명시적으로 재정의되지 않으면 DRF의 `ModelSerializer`는 유효성 검사 중에 이 필드를 자동으로 `required=True`로 표시합니다.
+
+`ProfileSerializer`가 중첩된 `social_accounts` 또는 `posts`에 대한 데이터를 수신할 때, 이 데이터에는 `profile` ID가 포함되어 있지 않습니다 (이는 저장 작업 중에 부모 `ProfileSerializer`에 의해 설정될 예정이기 때문입니다). 결과적으로 중첩된 `SocialAccountSerializer` 및 `PostSerializer` 인스턴스는 `profile` 필드가 누락되고 필수로 표시되어 유효성 검사에 실패합니다.
+
+### 2. `KeyError: 'profile'` (재도입됨)
+
+이 오류는 `SocialAccountSerializer` 또는 `PostSerializer`의 `Meta.fields`에서 `profile`을 제거하려고 시도했을 때 다시 나타났습니다.
+
+**트레이스백 스니펫 (`test_social_account_serializer_create` 등에서):**
+```
+E       KeyError: 'profile'
+...
+.venv\Lib\site-packages\rest_framework\utils\serializer_helpers.py:168: KeyError
+```
+
+**근본 원인:**
+`SocialAccountSerializer`의 `UniqueTogetherValidator`는 `profile`을 `fields`에 명시적으로 나열합니다. `profile`이 `Meta.fields`에 없으면 유효성 검사기가 이를 찾을 수 없어 `KeyError`가 발생합니다. 마찬가지로 DRF의 `ModelSerializer` 또는 사용자 정의 로직의 다른 부분에서도 `profile`이 인식되는 필드이기를 기대할 수 있습니다.
+
+### 3. `IntegrityError: NOT NULL constraint failed: sample_post.profile_id` (재도입됨)
+
+이 오류는 `PostSerializer`가 객체 생성 중에 `profile` 외래 키를 올바르게 처리하지 못했을 때 발생했습니다.
+
+**트레이스백 스니펫 (`test_post_serializer_create`에서):**
+```
+E       sqlite3.IntegrityError: NOT NULL constraint failed: sample_post.profile_id
+```
+
+**근본 원인:**
+이것은 모델 제약 조건에도 불구하고 `profile_id`가 설정되지 않은 상태로 `Post` 객체를 생성하려고 시도할 때 발생합니다. 이것은 처음에 `profile`을 `PostSerializer`의 `Meta.fields`에 추가하여 해결되었지만, 중첩된 유효성 검사 문제를 해결하기 위해 `fields`에서 `profile`을 제거하려고 시도했을 때 다시 나타났습니다.
+
+### 4. `AttributeError: 'WSGIRequest' object has no attribute 'query_params'`
+
+이 오류는 `test_profile_serializer_flex_fields_expand`에서 발생했습니다.
+
+**트레이스백 스니펫:**
+```
+E       AttributeError: 'WSGIRequest' object has no attribute 'query_params'
+...
+.venv\Lib\site-packages\rest_flex_fields\serializers.py:281: AttributeError
+```
+
+**근본 원인:**
+`drf-flex-fields` 라이브러리는 `query_params`에 접근하기 위해 시리얼라이저의 컨텍스트에 `rest_framework.request.Request` 객체가 있기를 기대합니다. 그러나 테스트는 원시 `WSGIRequest` 객체(`APIRequestFactory().get('/')`에서)를 전달하고 있었습니다. 이는 테스트 설정에서 `WSGIRequest`를 `rest_framework.request.Request` 객체로 래핑하여 해결되었습니다.
+
+**`sample/test_serializers.py` - 관련 테스트 설정 (수정됨):**
+```python
+from rest_framework.request import Request
+# ...
+factory = APIRequestFactory()
+request = Request(factory.get('/')) # WSGIRequest를 DRF Request로 래핑
+```
+
+### 5. `AssertionError: Relational fields should not provide a `queryset` argument, when setting read_only=`True`.`
+
+이 오류는 `profile`이 `serializers.PrimaryKeyRelatedField(queryset=Profile.objects.all(), read_only=True)`로 명시적으로 정의되었을 때 컬렉션 중에 발생했습니다.
+
+**트레이스백 스니펫:**
+```
+E   AssertionError: Relational fields should not provide a `queryset` argument, when setting read_only=`True`.
+```
+
+**근본 원인:**
+DRF의 `PrimaryKeyRelatedField`는 필드가 `read_only=True`일 때 `queryset`을 제공하는 것을 허용하지 않습니다. `queryset`은 입력 유효성 검사에 사용되는데, 이는 읽기 전용 필드에는 관련이 없습니다.
+
+## 시도 및 과제
+
+`ProfileSerializer` 내에 중첩될 때 `profile` 외래 키를 올바르게 처리하도록 `SocialAccountSerializer` 및 `PostSerializer`를 구성하기 위해 여러 번 시도했습니다.
+
+*   **시도 1: `profile = serializers.PrimaryKeyRelatedField(queryset=Profile.objects.all(), read_only=True)`:** `AssertionError`로 실패했습니다 (`read_only=True`일 때 `queryset`을 제공할 수 없음).
+*   **시도 2: `Meta.fields`에서 `profile` 제거:** `KeyError: 'profile'`로 실패했습니다 (유효성 검사기 및 기타 DRF 구성 요소는 `profile`이 필드이기를 기대함).
+*   **시도 3: `extra_kwargs = {'profile': {'required': False, 'allow_null': True}}` 사용:** 일부 경우에는 작동하는 것처럼 보였지만, 결국 중첩된 시리얼라이저에 대한 `required` 유효성 검사 오류로 실패했습니다. 이는 모델의 `ForeignKey`가 `null=False`일 때 `required=False`만으로는 충분하지 않음을 나타냅니다.
+*   **시도 4: 중첩된 시리얼라이저에서 `create`/`update` 메서드를 재정의하여 `context` 또는 `kwargs`에서 `profile`을 명시적으로 처리:** `profile` 필드에 대해 `read_only=True`와 함께 시도되었지만, `queryset` 충돌로 인해 `AssertionError`가 계속 발생했습니다.
+
+**주요 과제: `replace` 도구의 한계**
+
+이 문제를 디버깅하고 해결하는 데 있어 중요한 장애물은 `replace` 도구의 엄격함이었습니다. `SocialAccountSerializer` 및 `PostSerializer`에 대한 코드 블록을 수정하려는 반복적인 시도는 `old_string` 인수가 파일 내용과 정확히 일치하지 않아 (공백, 줄 바꿈 또는 기타 문자의 미묘한 차이로 인해) 실패했습니다. 이로 인해 제안된 솔루션의 반복적인 테스트 및 개선이 불가능했습니다.
+
+## 결론
+
+이 문제는 DRF의 중첩된 시리얼라이저 유효성 검사, `ForeignKey` 제약 조건 및 `drf-writable-nested` 라이브러리 간의 복잡한 상호 작용입니다. `drf-writable-nested`가 이를 단순화하는 것을 목표로 하지만, 모든 제약 조건(모델 `null=False`, 중첩된 유효성 검사, 부모 관리 외래 키 할당)을 충족하는 데 필요한 특정 구성은 파악하기 어렵고, 더 유연한 코드 수정 기능 없이는 진단하기 어렵습니다. `replace` 도구를 통해 코드 변경 사항을 안정적으로 적용할 수 없었기 때문에 추가 디버깅 및 솔루션 구현이 불가능했습니다.
+
+이 문제는 `drf-writable-nested`의 내부 작동에 대한 더 깊은 이해 또는 더 직접적이고 상호 작용적인 디버깅 환경이 필요합니다.
